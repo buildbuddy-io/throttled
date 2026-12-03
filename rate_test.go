@@ -250,3 +250,134 @@ func BenchmarkRateLimit(b *testing.B) {
 	}
 	_ = err
 }
+
+func TestRateLimit_SubNanosecondQuotaIncrements(t *testing.T) {
+	// Each quota unit takes 0.01 ns to refill.
+	mst, err := memstore.NewCtx(0)
+	require.NoError(t, err)
+	start := time.Unix(1000000000, 0)
+	st := testStore{store: mst, clock: start}
+	rl, err := throttled.NewGCRARateLimiterCtx(&st, throttled.RateQuota{
+		MaxRate: throttled.PerDuration(100, time.Nanosecond), MaxBurst: 199,
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	// Charging less than the limit should not be limited.
+	for _, remaining := range []int{100, 0} {
+		limited, result, err := rl.RateLimitCtx(ctx, "key", 100, false)
+		require.NoError(t, err)
+		require.False(t, limited)
+		require.Equal(t, 200, result.Limit)
+		require.Equal(t, remaining, result.Remaining)
+	}
+
+	// Charging more than the limit should be limited.
+	limited, result, err := rl.RateLimitCtx(ctx, "key", 100, false)
+	require.NoError(t, err)
+	require.True(t, limited)
+	require.Equal(t, time.Nanosecond, result.RetryAfter)
+	require.Equal(t, 2*time.Nanosecond, result.ResetAfter)
+
+	// Recording an overage still consumes the whole batch and creates debt.
+	limited, result, err = rl.RateLimitCtx(ctx, "key", 100, true)
+	require.NoError(t, err)
+	require.True(t, limited)
+	require.Equal(t, 3*time.Nanosecond, result.ResetAfter)
+	value, _, err := mst.GetWithTime(ctx, "key")
+	require.NoError(t, err)
+	require.Equal(t, start.Add(3*time.Nanosecond).UnixNano(), value)
+
+	limited, result, err = rl.RateLimitCtx(ctx, "key", 0, false)
+	require.NoError(t, err)
+	require.True(t, limited)
+	require.Equal(t, time.Nanosecond, result.RetryAfter)
+
+	st.clock = start.Add(time.Nanosecond)
+	limited, _, err = rl.RateLimitCtx(ctx, "key", 0, false)
+	require.NoError(t, err)
+	require.False(t, limited)
+	st.clock = start.Add(2 * time.Nanosecond)
+	limited, _, err = rl.RateLimitCtx(ctx, "key", 100, false)
+	require.NoError(t, err)
+	require.False(t, limited)
+}
+
+func TestRateLimit_RoundsUpFractionalCharges(t *testing.T) {
+	// Each quota unit takes 0.5 ns to refill.
+	mst, err := memstore.NewCtx(0)
+	require.NoError(t, err)
+	start := time.Unix(1000000000, 0)
+	st := testStore{store: mst, clock: start}
+	rl, err := throttled.NewGCRARateLimiterCtx(&st, throttled.RateQuota{
+		MaxRate: throttled.PerDuration(2, time.Nanosecond), MaxBurst: 0,
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	// Charging one unit of quota means that all quota will be restored
+	// in 0.5ns. This sub-nanosecond charge should not disappear,
+	// and should be rounded up to 1ns.
+	limited, _, err := rl.RateLimitCtx(ctx, "key", 1, false)
+	require.NoError(t, err)
+	require.False(t, limited)
+	value, _, err := mst.GetWithTime(ctx, "key")
+	require.NoError(t, err)
+	require.Equal(t, start.Add(time.Nanosecond).UnixNano(), value)
+
+	// Because the first charge should've successfully consumed quota,
+	// future charges should be limited.
+	limited, result, err := rl.RateLimitCtx(ctx, "key", 0, false)
+	require.NoError(t, err)
+	require.True(t, limited)
+	require.Equal(t, time.Nanosecond, result.RetryAfter)
+
+	st.clock = start.Add(time.Nanosecond)
+	limited, _, err = rl.RateLimitCtx(ctx, "key", 1, false)
+	require.NoError(t, err)
+	require.False(t, limited)
+}
+
+func TestRateConstructors_PreserveFractionalIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rate   throttled.Rate
+		count  int
+		period time.Duration
+	}{
+		{"nanosecond", throttled.PerDuration(7, 13*time.Nanosecond), 7, 13 * time.Nanosecond},
+		{"second", throttled.PerSec(3), 3, time.Second},
+		{"minute", throttled.PerMin(7), 7, time.Minute},
+		{"hour", throttled.PerHour(11), 11, time.Hour},
+		{"day", throttled.PerDay(13), 13, 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mst, err := memstore.NewCtx(0)
+			require.NoError(t, err)
+			st := testStore{store: mst, clock: time.Unix(1000000000, 0)}
+			rl, err := throttled.NewGCRARateLimiterCtx(&st, throttled.RateQuota{MaxRate: tc.rate, MaxBurst: tc.count - 1})
+			require.NoError(t, err)
+			limited, result, err := rl.RateLimitCtx(context.Background(), "key", tc.count, false)
+			require.NoError(t, err)
+			require.False(t, limited)
+			assert.InDelta(t, float64(tc.period), float64(result.ResetAfter), 1)
+			count, period := tc.rate.Quota()
+			assert.Equal(t, tc.count, count)
+			assert.Equal(t, tc.period, period)
+		})
+	}
+}
+
+func TestRateLimitRejectsInvalidIntervals(t *testing.T) {
+	for _, rate := range []throttled.Rate{
+		{},
+		throttled.PerSec(0),
+		throttled.PerSec(-1),
+		throttled.PerDuration(0, 0),
+		throttled.PerDuration(1, -time.Second),
+		throttled.PerDuration(1, 1<<62),
+	} {
+		_, err := throttled.NewGCRARateLimiterCtx(nil, throttled.RateQuota{MaxRate: rate, MaxBurst: 1})
+		require.Error(t, err)
+	}
+}

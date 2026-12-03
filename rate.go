@@ -3,6 +3,7 @@ package throttled
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -81,8 +82,8 @@ func (r *rateLimitResult) RetryAfter() time.Duration { return r.retryAfter }
 // Rate describes a frequency of an activity such as the number of requests
 // allowed per minute.
 type Rate struct {
-	period time.Duration // Time between equally spaced requests at the rate
-	count  int           // Used internally for deprecated `RateLimit` interface only
+	period float64 // Nanoseconds between equally spaced requests, including fractions
+	count  int     // Used internally for deprecated `RateLimit` interface only
 }
 
 // RateQuota describes the number of requests allowed per time period.
@@ -105,19 +106,19 @@ type RateQuota struct {
 }
 
 // PerSec represents a number of requests per second.
-func PerSec(n int) Rate { return Rate{time.Second / time.Duration(n), n} }
+func PerSec(n int) Rate { return PerDuration(n, time.Second) }
 
 // PerMin represents a number of requests per minute.
-func PerMin(n int) Rate { return Rate{time.Minute / time.Duration(n), n} }
+func PerMin(n int) Rate { return PerDuration(n, time.Minute) }
 
 // PerHour represents a number of requests per hour.
-func PerHour(n int) Rate { return Rate{time.Hour / time.Duration(n), n} }
+func PerHour(n int) Rate { return PerDuration(n, time.Hour) }
 
 // PerDay represents a number of requests per day.
-func PerDay(n int) Rate { return Rate{24 * time.Hour / time.Duration(n), n} }
+func PerDay(n int) Rate { return PerDuration(n, 24*time.Hour) }
 
 // PerDuration represents a number of requests per provided duration.
-func PerDuration(n int, d time.Duration) Rate { return Rate{d / time.Duration(n), n} }
+func PerDuration(n int, d time.Duration) Rate { return Rate{float64(d) / float64(n), n} }
 
 // GCRARateLimiterCtx is a RateLimiter that users the generic cell-rate
 // algorithm. The algorithm has been slightly modified from its usual
@@ -129,12 +130,12 @@ type GCRARateLimiterCtx struct {
 	// Think of the DVT as our flexibility:
 	// How far can you deviate from the nominal equally spaced schedule?
 	// If you like leaky buckets, think about it as the size of your bucket.
-	delayVariationTolerance time.Duration
+	delayVariationToleranceNs float64
 
 	// Think of the emission interval as the time between events
 	// in the nominal equally spaced schedule. If you like leaky buckets,
 	// think of it as how frequently the bucket leaks one unit.
-	emissionInterval time.Duration
+	emissionIntervalNs float64
 
 	store GCRAStoreCtx
 
@@ -150,19 +151,23 @@ type GCRARateLimiterCtx struct {
 // followed by one request per second indefinitely whereas PerSec(1)
 // only permits one request per second with no tolerance for bursts.
 func NewGCRARateLimiterCtx(st GCRAStoreCtx, quota RateQuota) (*GCRARateLimiterCtx, error) {
-	if quota.MaxBurst < 0 {
+	if quota.MaxBurst < 0 || quota.MaxBurst+1 <= 0 {
 		return nil, fmt.Errorf("invalid RateQuota %#v; MaxBurst must be greater than zero", quota)
 	}
-	if quota.MaxRate.period <= 0 {
+	if quota.MaxRate.period <= 0 || math.IsNaN(quota.MaxRate.period) || math.IsInf(quota.MaxRate.period, 0) {
 		return nil, fmt.Errorf("invalid RateQuota %#v; MaxRate must be greater than zero", quota)
+	}
+	tolerance := quota.MaxRate.period * float64(quota.MaxBurst+1)
+	if tolerance >= 1<<63 {
+		return nil, fmt.Errorf("invalid RateQuota %#v; burst interval exceeds time.Duration", quota)
 	}
 
 	return &GCRARateLimiterCtx{
-		delayVariationTolerance: quota.MaxRate.period * (time.Duration(quota.MaxBurst) + 1),
-		emissionInterval:        quota.MaxRate.period,
-		limit:                   quota.MaxBurst + 1,
-		store:                   st,
-		maxCASAttemptsLimit:     maxCASAttempts,
+		delayVariationToleranceNs: tolerance,
+		emissionIntervalNs:        quota.MaxRate.period,
+		limit:                     quota.MaxBurst + 1,
+		store:                     st,
+		maxCASAttemptsLimit:       maxCASAttempts,
 	}, nil
 }
 
@@ -189,6 +194,10 @@ func (g *GCRARateLimiterCtx) RateLimitCtx(ctx context.Context, key string, quant
 	var ttl time.Duration
 	rlc := RateLimitResult{Limit: g.limit, RetryAfter: -1}
 	limited := false
+	increment := float64(quantity) * g.emissionIntervalNs
+	if increment >= 1<<63 || increment < -(1<<63) {
+		return false, rlc, fmt.Errorf("quantity %d produces an increment outside time.Duration", quantity)
+	}
 
 	i := 0
 	for {
@@ -209,18 +218,19 @@ func (g *GCRARateLimiterCtx) RateLimitCtx(ctx context.Context, key string, quant
 			tat = time.Unix(0, tatVal)
 		}
 
-		increment := time.Duration(quantity) * g.emissionInterval
+		baseTat := tat
 		if now.After(tat) {
-			newTat = now.Add(increment)
-		} else {
-			newTat = tat.Add(increment)
+			baseTat = now
 		}
+		delay := float64(baseTat.Sub(now)) + increment
+		// time.Duration can only hold up to nanosecond precision.
+		// Round up fractional nanoseconds to 1ns so sub-nanosecond charges don't disappear.
+		newTat = baseTat.Add(time.Duration(math.Ceil(increment)))
 
 		// Block the request if the next permitted time is in the future
-		allowAt := newTat.Add(-(g.delayVariationTolerance))
-		if diff := now.Sub(allowAt); diff < 0 {
-			if increment <= g.delayVariationTolerance {
-				rlc.RetryAfter = -diff
+		if diff := delay - g.delayVariationToleranceNs; diff > 0 || quantity > g.limit {
+			if quantity <= g.limit {
+				rlc.RetryAfter = time.Duration(math.Ceil(diff))
 				ttl = tat.Sub(now)
 			}
 			limited = true
@@ -263,9 +273,14 @@ func (g *GCRARateLimiterCtx) RateLimitCtx(ctx context.Context, key string, quant
 		rlc.RetryAfter = -1
 	}
 
-	next := g.delayVariationTolerance - ttl
-	if next > -g.emissionInterval {
-		rlc.Remaining = int(next / g.emissionInterval)
+	next := g.delayVariationToleranceNs - float64(ttl)
+	if next > -g.emissionIntervalNs {
+		remaining := next / g.emissionIntervalNs
+		if remaining >= float64(g.limit) {
+			rlc.Remaining = g.limit
+		} else {
+			rlc.Remaining = int(remaining)
+		}
 	}
 	rlc.ResetAfter = ttl
 
