@@ -3,6 +3,7 @@ package throttled
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 )
@@ -11,7 +12,7 @@ import (
 //
 // Deprecated: Use Rate and RateLimiter instead.
 func (q Rate) Quota() (int, time.Duration) {
-	return q.count, q.period * time.Duration(q.count)
+	return q.count, time.Duration(math.Round(q.period * float64(q.count)))
 }
 
 // Q represents a custom quota.
@@ -66,7 +67,7 @@ func RateLimit(q Quota, vary *VaryBy, store GCRAStore) *Throttler {
 		period = time.Second
 	}
 
-	rate := Rate{period: period / time.Duration(count)}
+	rate := PerDuration(count, period)
 	limiter, err := NewGCRARateLimiterCtx(WrapStoreWithContext(store), RateQuota{rate, count - 1})
 
 	// This panic in unavoidable because the original interface does
